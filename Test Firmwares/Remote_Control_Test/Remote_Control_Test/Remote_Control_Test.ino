@@ -37,7 +37,7 @@
 #include <math.h>
 #include <Preferences.h>
 #include <WiFiClientSecure.h>
-#include <HTTPClient.h>
+// HTTPClient removed — AI pipeline uses raw WiFiClientSecure for TLS reuse
 #include "mbedtls/base64.h"
 #include "face_display.h"
 #include "boot_expressions.h"
@@ -57,9 +57,9 @@ bool wifiSTAConnected = false;
 int connectedNetworkIdx = -1;
 Preferences wifiPrefs;
 
-// OpenAI API Key — loaded from NVS at runtime. Set via Settings menu / captive portal.
-// NEVER hardcode a real key here; this file is committed to a public repo.
-String openaiKey = "";
+// OpenAI API Key — REPLACE WITH YOUR OWN KEY BEFORE FLASHING
+// Get one at: https://platform.openai.com/api-keys
+String openaiKey = "sk-proj-REPLACE_WITH_YOUR_OPENAI_API_KEY";
 String ttsVoice = "alloy";  // TTS voice (changeable from Settings)
 
 // ==================== Camera Pins (XIAO ESP32S3 Sense) ====================
@@ -168,9 +168,10 @@ bool bootAnimDone = false;      // don't track eyes until boot animation finishe
 
 // Expression mode state machine
 enum ExprMode {
-  EXPR_JOYSTICK,   // eyes follow joystick (default active mode)
+  EXPR_JOYSTICK,   // eyes follow joystick (RC mode)
   EXPR_IDLE,       // bliss expression (no activity for 10s)
-  EXPR_HEART       // heart expression (button pressed, 4s then → bliss)
+  EXPR_HEART,      // heart expression (button pressed, 4s then → bliss)
+  EXPR_AI          // AI mode: expression driven by aiState
 };
 ExprMode exprMode = EXPR_JOYSTICK;
 unsigned long lastJoystickActivity = 0;  // millis of last joystick movement
@@ -185,6 +186,18 @@ volatile AIState aiState = AI_IDLE;
 volatile bool aiModeActive = false;     // when true, sound engine yields I2S
 String lastAIResponse = "";            // last AI text response (shown in UI)
 String lastUserText = "";              // last user transcription
+
+// --- AI-Default / Snap Detection ---
+volatile bool snapDetectionEnabled = true;   // snap task runs when true
+volatile bool rcModeActive = false;          // true when user is in RC mode
+TaskHandle_t snapTaskHandle = NULL;          // handle for snap detection task
+volatile AIState lastDrawnAIState = AI_IDLE; // track which AI expression was last drawn
+volatile int16_t snapThreshold = 15000;      // configurable snap detection threshold (5000-30000)
+volatile unsigned long lastRCHeartbeat = 0;  // last time RC page sent a ping
+int aiAnimFrame = 0;                         // current blink animation frame index
+unsigned long aiAnimLastMs = 0;              // timestamp of last blink frame switch
+unsigned long aiNodStartMs = 0;              // nod cycle reference timestamp
+#define RC_HEARTBEAT_TIMEOUT 10000           // 10 seconds without ping → auto-switch to AI
 
 #define MIC_DATA_PIN   41   // GPIO41 - PDM mic data
 #define MIC_CLOCK_PIN  42   // GPIO42 - PDM mic clock
@@ -401,7 +414,6 @@ void servoSetPercent(int pct) {
   // 0 = top (1400us), 50 = center (1600us), 100 = bottom (1800us)
   pct = constrain(pct, 0, 100);
   int pulseUs = map(pct, 0, 100, SERVO_MIN_US, SERVO_MAX_US);
-  Serial.printf("Servo: %d%% -> %dus\n", pct, pulseUs);
   servoSetPulseUs(pulseUs);
 }
 
@@ -708,6 +720,162 @@ void playWiggleSound() {
   if (!speakerOk) return;
   Serial.println("[Wiggle] Playing wiggle sound");
   xTaskCreate(wiggleSoundTask, "wiggle", 4096, NULL, 1, NULL);
+}
+
+// ==================== Snap Detection ====================
+
+// Short ascending chirp to acknowledge double-snap (~200ms)
+void playSnapAckSound() {
+  speaker.setPins(I2S_BCLK, I2S_LRC, I2S_DOUT);
+  if (!speaker.begin(I2S_MODE_STD, HORN_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
+    Serial.println("[Snap] Speaker init failed for ack beep");
+    return;
+  }
+
+  const int BUF = 256;
+  int16_t buf[BUF];
+  float phase = 0.0f;
+
+  // Two ascending tones: 800Hz 80ms + 1200Hz 80ms
+  float freqs[] = {800.0f, 1200.0f};
+  int durSamples[] = {1280, 1280};  // 80ms each at 16kHz
+
+  for (int t = 0; t < 2; t++) {
+    int written = 0;
+    while (written < durSamples[t]) {
+      int chunk = min(BUF, durSamples[t] - written);
+      for (int i = 0; i < chunk; i++) {
+        int pos = written + i;
+        float env = 1.0f;
+        int fadeLen = 200;  // ~12ms fade in/out
+        if (pos < fadeLen) env = (float)pos / fadeLen;
+        if (pos > durSamples[t] - fadeLen) env = (float)(durSamples[t] - pos) / fadeLen;
+        buf[i] = (int16_t)(sinf(phase) * 5000.0f * env);
+        phase += 2.0f * M_PI * freqs[t] / HORN_SAMPLE_RATE;
+        if (phase >= 2.0f * M_PI) phase -= 2.0f * M_PI;
+      }
+      speaker.write((uint8_t*)buf, chunk * sizeof(int16_t));
+      written += chunk;
+    }
+  }
+
+  // Flush silence to prevent MAX98357 auto-mute click
+  memset(buf, 0, sizeof(buf));
+  speaker.write((uint8_t*)buf, sizeof(buf));
+
+  speaker.end();
+  delay(50);
+  Serial.println("[Snap] Ack beep played");
+}
+
+// Forward declare aiStartRecording (defined later)
+void aiStartRecording();
+
+// Background task: listens for double-snap to trigger AI conversation
+void snapDetectionTask(void* param) {
+  Serial.println("[Snap] Detection task started");
+
+  const int CHUNK_SAMPLES = 64;
+  int16_t samples[CHUNK_SAMPLES];
+
+  const unsigned long DOUBLE_SNAP_WINDOW = 800;
+  const unsigned long SNAP_MIN_GAP = 100;
+
+  while (true) {
+    // Gate: only listen when conditions are met
+    if (!snapDetectionEnabled || rcModeActive || aiState != AI_IDLE) {
+      vTaskDelay(pdMS_TO_TICKS(200));
+      continue;
+    }
+
+    // Init PDM mic
+    I2SClass snapMic;
+    snapMic.setPinsPdmRx(MIC_CLOCK_PIN, MIC_DATA_PIN);
+    if (!snapMic.begin(I2S_MODE_PDM_RX, MIC_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
+      Serial.println("[Snap] Mic init failed, retrying...");
+      vTaskDelay(pdMS_TO_TICKS(2000));
+      continue;
+    }
+    Serial.println("[Snap] Listening for snaps...");
+
+    // Discard warmup noise (300ms)
+    unsigned long warmupEnd = millis() + 300;
+    while (millis() < warmupEnd) {
+      if (snapMic.available() > 0) {
+        snapMic.readBytes((char*)samples, min((size_t)snapMic.available(), sizeof(samples)));
+      }
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    unsigned long firstSnapTime = 0;
+    bool waitingForSecond = false;
+    bool triggered = false;
+
+    // Snap detection loop
+    while (snapDetectionEnabled && !rcModeActive && aiState == AI_IDLE) {
+      size_t avail = snapMic.available();
+      if (avail >= CHUNK_SAMPLES * sizeof(int16_t)) {
+        size_t toRead = min(avail, (size_t)(CHUNK_SAMPLES * sizeof(int16_t)));
+        snapMic.readBytes((char*)samples, toRead);
+        int readSamples = toRead / sizeof(int16_t);
+
+        // Find peak amplitude
+        int16_t peak = 0;
+        for (int i = 0; i < readSamples; i++) {
+          int16_t absVal = abs(samples[i]);
+          if (absVal > peak) peak = absVal;
+        }
+
+        unsigned long now = millis();
+
+        if (peak > snapThreshold) {
+          if (!waitingForSecond) {
+            firstSnapTime = now;
+            waitingForSecond = true;
+            Serial.printf("[Snap] First snap (peak=%d)\n", peak);
+          } else if (now - firstSnapTime >= SNAP_MIN_GAP) {
+            Serial.printf("[Snap] Double-snap confirmed (peak=%d, gap=%lums)\n",
+                          peak, now - firstSnapTime);
+            triggered = true;
+            break;
+          }
+        }
+
+        // Timeout: reset if second snap doesn't arrive
+        if (waitingForSecond && now - firstSnapTime > DOUBLE_SNAP_WINDOW) {
+          waitingForSecond = false;
+        }
+      }
+
+      vTaskDelay(pdMS_TO_TICKS(5));
+    }
+
+    // Stop snap mic
+    snapMic.end();
+
+    if (triggered) {
+      // Play acknowledgment chirp
+      playSnapAckSound();
+
+      // Start AI conversation pipeline
+      aiStartRecording();
+
+      // Wait for conversation to complete
+      while (aiState != AI_IDLE) {
+        vTaskDelay(pdMS_TO_TICKS(200));
+      }
+
+      // Post-AI cleanup: reclaim I2S for snap mic
+      if (!rcModeActive) {
+        speaker.end();
+        delay(50);
+        aiModeActive = true;
+      }
+
+      // Cooldown before resuming detection
+      vTaskDelay(pdMS_TO_TICKS(500));
+    }
+  }
 }
 
 // ==================== FM Synth Sound Engine ====================
@@ -1019,6 +1187,64 @@ void updateExpressionState() {
 
   unsigned long now = millis();
 
+  // --- AI mode expressions (highest priority when in AI mode) ---
+  if (exprMode == EXPR_AI) {
+    AIState currentAI = aiState;
+
+    // Handle state transitions — set up initial expression + servo
+    if (currentAI != lastDrawnAIState) {
+      lastDrawnAIState = currentAI;
+      switch (currentAI) {
+        case AI_IDLE:
+          drawRGBFrame(expr_joy_bliss);
+          servoSetPercent(50);  // center
+          Serial.println("[Expr] AI -> IDLE (bliss)");
+          break;
+        case AI_RECORDING:
+          aiAnimFrame = 0;
+          aiAnimLastMs = now;
+          drawRGBFrame(expr_blink_anim[0].data);  // start blink loop
+          servoSetPercent(50);
+          Serial.println("[Expr] AI -> RECORDING (blink loop)");
+          break;
+        case AI_PROCESSING:
+          drawRGBFrame(expr_joy_up);  // eyes look up = thinking
+          servoSetPercent(50);
+          Serial.println("[Expr] AI -> PROCESSING (eyes up)");
+          break;
+        case AI_SPEAKING:
+          drawRGBFrame(expr_joy_bliss);  // happy face while nodding
+          aiNodStartMs = now;
+          Serial.println("[Expr] AI -> SPEAKING (nod)");
+          break;
+      }
+    }
+
+    // Continuous blink animation during listening
+    if (currentAI == AI_RECORDING) {
+      if (now - aiAnimLastMs >= expr_blink_anim[aiAnimFrame].duration_ms) {
+        aiAnimFrame++;
+        if (aiAnimFrame >= EXPR_BLINK_FRAME_COUNT) aiAnimFrame = 0;
+        drawRGBFrame(expr_blink_anim[aiAnimFrame].data);
+        aiAnimLastMs = now;
+      }
+    }
+
+    // Continuous head nod during speaking (1 second triangle wave cycle)
+    if (currentAI == AI_SPEAKING) {
+      unsigned long elapsed = (now - aiNodStartMs) % 1000;
+      int nodPct;
+      if (elapsed < 500) {
+        nodPct = map(elapsed, 0, 500, 35, 65);   // up → down
+      } else {
+        nodPct = map(elapsed, 500, 1000, 65, 35); // down → up
+      }
+      servoSetPercent(nodPct);
+    }
+
+    return;  // skip joystick/idle/heart logic
+  }
+
   // --- Handle heart button request (from HTTP handler) ---
   if (heartRequested) {
     heartRequested = false;
@@ -1122,14 +1348,92 @@ uint8_t* aiRecordAudio(size_t &outSize) {
   size_t totalRecorded = 0;
   unsigned long startTime = millis();
 
-  // Record until stopped or max time
+  // Auto-calibrating silence detection (VAD) using RMS with DC offset removal
+  // Phase 0 (first 0.5s): discard mic startup noise (MEMS power-up transient)
+  // Phase 1 (0.5s - 1.0s): measure ambient RMS noise floor — user hasn't started speaking yet
+  // Phase 2 (after calibration): detect speech then 2s of silence → stop
+  const unsigned long MIC_WARMUP_MS = 500;           // discard startup noise (MEMS transient)
+  const unsigned long CALIBRATION_MS = 500;           // noise floor measurement window (after warmup)
+  const unsigned long SILENCE_TIMEOUT_MS = 2000;     // 2s of quiet after speech → stop
+  const int NOISE_FLOOR_MULTIPLIER = 2;              // speech must be 2× above noise floor RMS
+
+  // Calibration state
+  long noiseRmsSum = 0;
+  int noiseRmsChunks = 0;
+  int32_t speechThreshold = 0;
+  bool calibrated = false;
+
+  // Speech detection state
+  bool speechDetected = false;
+  unsigned long silenceStart = 0;
+
+  // Record until stopped, silence detected, or max time
   while (aiState == AI_RECORDING) {
     size_t avail = mic.available();
     if (avail > 0) {
       size_t toRead = min(avail, maxPCMBytes - totalRecorded);
       if (toRead == 0) break;  // buffer full
       size_t bytesRead = mic.readBytes((char*)(pcmBuf + totalRecorded), toRead);
+
+      // Compute RMS with DC offset removal for this chunk
+      int16_t *samples = (int16_t*)(pcmBuf + totalRecorded);
+      size_t numSamples = bytesRead / 2;
+
+      // Pass 1: compute mean (DC offset)
+      int32_t sum = 0;
+      for (size_t i = 0; i < numSamples; i++) {
+        sum += samples[i];
+      }
+      int16_t dcOffset = (numSamples > 0) ? (sum / (int32_t)numSamples) : 0;
+
+      // Pass 2: compute RMS of AC component (signal minus DC offset)
+      int64_t sqSum = 0;
+      for (size_t i = 0; i < numSamples; i++) {
+        int32_t ac = (int32_t)samples[i] - dcOffset;
+        sqSum += ac * ac;
+      }
+      int32_t rms = (numSamples > 0) ? (int32_t)sqrt((double)sqSum / numSamples) : 0;
+
       totalRecorded += bytesRead;
+      unsigned long now = millis();
+      unsigned long elapsed = now - startTime;
+
+      if (!calibrated) {
+        if (elapsed < MIC_WARMUP_MS) {
+          // Phase 0: discard mic startup noise (MEMS transient)
+        } else if (elapsed < MIC_WARMUP_MS + CALIBRATION_MS) {
+          // Phase 1: accumulate noise floor RMS samples
+          noiseRmsSum += rms;
+          noiseRmsChunks++;
+        } else {
+          // Calibration complete
+          int32_t avgNoiseRms = (noiseRmsChunks > 0) ? (noiseRmsSum / noiseRmsChunks) : 50;
+          speechThreshold = avgNoiseRms * NOISE_FLOOR_MULTIPLIER;
+          if (speechThreshold < 80) speechThreshold = 80;  // sensible minimum
+          calibrated = true;
+          Serial.printf("[AI] VAD calibrated — DC offset: %d, noise RMS: %ld, speech threshold: %ld\n",
+            dcOffset, avgNoiseRms, speechThreshold);
+        }
+      } else {
+        // Phase 2: detect speech then silence
+        // Debug: log RMS every ~0.5s so we can see speech vs silence levels
+        static unsigned long lastVadLog = 0;
+        if (now - lastVadLog > 500) {
+          Serial.printf("[VAD] RMS: %ld | thr: %ld | speech: %s\n",
+            rms, speechThreshold, speechDetected ? "YES" : "no");
+          lastVadLog = now;
+        }
+        if (rms > speechThreshold) {
+          speechDetected = true;
+          silenceStart = now;  // reset silence timer
+        } else if (speechDetected) {
+          if (now - silenceStart > SILENCE_TIMEOUT_MS) {
+            Serial.printf("[AI] Silence detected after %.1fs (RMS: %ld < %ld) — stopping\n",
+              (float)elapsed / 1000.0f, rms, speechThreshold);
+            break;
+          }
+        }
+      }
     }
     // Safety timeout
     if (millis() - startTime > (AI_MAX_RECORD_SEC * 1000UL)) {
@@ -1168,16 +1472,200 @@ uint8_t* aiRecordAudio(size_t &outSize) {
 }
 
 // Send WAV audio to OpenAI Whisper for transcription
-String aiTranscribe(uint8_t *wavData, size_t wavLen) {
-  Serial.println("[AI] Transcribing audio...");
+// ==================== HTTP Response Helpers (keep-alive) ====================
 
-  WiFiClientSecure client;
-  client.setInsecure();  // skip cert verification for now
+// Parse HTTP response headers. Returns Content-Length (-1 if chunked/missing).
+// Sets httpStatus and isChunked flag.
+long parseHttpHeaders(WiFiClientSecure &client, int &httpStatus, bool &isChunked) {
+  httpStatus = 0;
+  isChunked = false;
+  long contentLength = -1;
 
-  if (!client.connect("api.openai.com", 443)) {
-    Serial.println("[AI] Connection to OpenAI failed");
-    return "";
+  // Wait for server to start sending response data
+  unsigned long waitStart = millis();
+  while (!client.available() && client.connected()) {
+    if (millis() - waitStart > 60000) {  // 60s max wait
+      Serial.println("[HTTP] Timeout waiting for response");
+      return -1;
+    }
+    delay(10);
   }
+  if (!client.available()) {
+    Serial.println("[HTTP] Connection lost while waiting for response");
+    return -1;
+  }
+
+  // Read status line: "HTTP/1.1 200 OK"
+  String statusLine = client.readStringUntil('\n');
+  statusLine.trim();
+  int sp = statusLine.indexOf(' ');
+  if (sp > 0) httpStatus = statusLine.substring(sp + 1, sp + 4).toInt();
+  Serial.printf("[HTTP] Status: %d  (raw: '%s')\n", httpStatus, statusLine.c_str());
+
+  // Read headers
+  while (client.connected()) {
+    // Wait for next header line to arrive
+    unsigned long hdrWait = millis();
+    while (!client.available() && client.connected()) {
+      if (millis() - hdrWait > 10000) break;  // 10s header timeout
+      delay(1);
+    }
+    String hdr = client.readStringUntil('\n');
+    hdr.trim();
+    if (hdr.length() == 0) break;  // empty line = end of headers
+    // Check for Content-Length (case-insensitive)
+    String hdrLower = hdr;
+    hdrLower.toLowerCase();
+    if (hdrLower.startsWith("content-length:")) {
+      contentLength = hdr.substring(hdr.indexOf(':') + 1).toInt();
+    }
+    // Check for chunked encoding
+    if (hdrLower.indexOf("chunked") >= 0) {
+      isChunked = true;
+    }
+  }
+
+  if (isChunked) Serial.println("[HTTP] Transfer-Encoding: chunked");
+  else Serial.printf("[HTTP] Content-Length: %ld\n", contentLength);
+
+  return contentLength;
+}
+
+// Read a complete HTTP response (text). Handles Content-Length and chunked encoding.
+String readHttpResponse(WiFiClientSecure &client, int &httpStatus) {
+  bool isChunked = false;
+  long contentLength = parseHttpHeaders(client, httpStatus, isChunked);
+
+  String body;
+
+  if (isChunked) {
+    // Read chunked body: <hex-size>\r\n<data>\r\n ... 0\r\n\r\n
+    unsigned long timeout = millis();
+    while (client.connected()) {
+      // Read chunk size line (hex)
+      String chunkLine = client.readStringUntil('\n');
+      chunkLine.trim();
+      long chunkSize = strtol(chunkLine.c_str(), NULL, 16);
+      if (chunkSize <= 0) break;  // last chunk (size 0)
+
+      // Read chunk data
+      long chunkRead = 0;
+      while (chunkRead < chunkSize && client.connected()) {
+        if (client.available()) {
+          body += (char)client.read();
+          chunkRead++;
+          timeout = millis();
+        } else {
+          if (millis() - timeout > 30000) break;
+          delay(1);
+        }
+      }
+      // Read trailing \r\n after chunk data
+      client.readStringUntil('\n');
+    }
+  } else if (contentLength > 0) {
+    // Read exactly Content-Length bytes
+    body.reserve(contentLength + 1);
+    long bytesRead = 0;
+    unsigned long timeout = millis();
+    while (bytesRead < contentLength && client.connected()) {
+      if (client.available()) {
+        body += (char)client.read();
+        bytesRead++;
+        timeout = millis();
+      } else {
+        if (millis() - timeout > 30000) break;
+        delay(1);
+      }
+    }
+  } else {
+    // Fallback: read with short timeout
+    unsigned long timeout = millis();
+    while (millis() - timeout < 5000 && client.connected()) {
+      if (client.available()) {
+        body += (char)client.read();
+        timeout = millis();
+      } else {
+        delay(1);
+      }
+    }
+  }
+
+  Serial.printf("[HTTP] Body: %u bytes\n", body.length());
+  return body;
+}
+
+// Read binary HTTP response body into a buffer. Handles Content-Length and chunked encoding.
+size_t readHttpResponseBinary(WiFiClientSecure &client, int &httpStatus,
+                              uint8_t *buf, size_t bufSize) {
+  bool isChunked = false;
+  long contentLength = parseHttpHeaders(client, httpStatus, isChunked);
+
+  size_t totalRead = 0;
+  unsigned long timeout = millis();
+
+  if (isChunked) {
+    // Read chunked body into buffer
+    while (client.connected()) {
+      String chunkLine = client.readStringUntil('\n');
+      chunkLine.trim();
+      long chunkSize = strtol(chunkLine.c_str(), NULL, 16);
+      if (chunkSize <= 0) break;
+
+      long chunkRead = 0;
+      while (chunkRead < chunkSize && client.connected() && totalRead < bufSize) {
+        int avail = client.available();
+        if (avail > 0) {
+          size_t toRead = min((size_t)avail, (size_t)(chunkSize - chunkRead));
+          toRead = min(toRead, bufSize - totalRead);
+          toRead = min(toRead, (size_t)2048);
+          int bytesRead = client.read(buf + totalRead, toRead);
+          if (bytesRead > 0) {
+            totalRead += bytesRead;
+            chunkRead += bytesRead;
+            timeout = millis();
+          }
+        } else {
+          if (millis() - timeout > 30000) break;
+          delay(1);
+        }
+      }
+      // Read trailing \r\n
+      client.readStringUntil('\n');
+    }
+  } else if (contentLength > 0) {
+    if ((size_t)contentLength > bufSize) {
+      Serial.printf("[AI] Response too large: %ld > %u, truncating\n", contentLength, bufSize);
+      contentLength = bufSize;
+    }
+    while (totalRead < (size_t)contentLength && client.connected()) {
+      int avail = client.available();
+      if (avail > 0) {
+        size_t toRead = min((size_t)avail, (size_t)contentLength - totalRead);
+        toRead = min(toRead, (size_t)2048);
+        int bytesRead = client.read(buf + totalRead, toRead);
+        if (bytesRead > 0) {
+          totalRead += bytesRead;
+          timeout = millis();
+        }
+      } else {
+        if (millis() - timeout > 30000) break;
+        delay(1);
+      }
+    }
+  } else {
+    Serial.printf("[AI] Binary response: no Content-Length or chunked (status %d)\n", httpStatus);
+    return 0;
+  }
+
+  Serial.printf("[HTTP] Binary body: %u bytes\n", totalRead);
+  return totalRead;
+}
+
+// ==================== AI Transcribe (STT) ====================
+
+String aiTranscribe(WiFiClientSecure &client, uint8_t *wavData, size_t wavLen) {
+  Serial.println("[AI] Transcribing audio...");
 
   String boundary = "----PAWME_Boundary";
   String bodyStart =
@@ -1196,10 +1684,9 @@ String aiTranscribe(uint8_t *wavData, size_t wavLen) {
   client.println("Authorization: Bearer " + openaiKey);
   client.println("Content-Type: multipart/form-data; boundary=" + boundary);
   client.println("Content-Length: " + String(contentLength));
-  client.println("Connection: close");
+  client.println("Connection: keep-alive");
   client.println();
 
-  // Send body start
   client.print(bodyStart);
 
   // Send audio data in chunks
@@ -1209,25 +1696,25 @@ String aiTranscribe(uint8_t *wavData, size_t wavLen) {
     size_t toSend = min(chunkSize, wavLen - sent);
     client.write(wavData + sent, toSend);
     sent += toSend;
-    delay(10);
+    delay(1);
   }
 
   client.print(bodyEnd);
 
-  // Read response
-  String response = "";
-  unsigned long timeout = millis();
-  while (client.connected() || client.available()) {
-    if (client.available()) {
-      response += client.readStringUntil('\n');
-      timeout = millis();
-    }
-    if (millis() - timeout > 30000) break;
-  }
-  client.stop();
+  // Read response using Content-Length based reader (keep-alive safe)
+  int httpStatus = 0;
+  String response = readHttpResponse(client, httpStatus);
 
-  // Parse transcription text from response JSON
-  // Response contains: {"text":"transcribed text here"}
+  if (httpStatus != 200) {
+    Serial.printf("[AI] Transcribe HTTP error: %d\n", httpStatus);
+    Serial.println(response.substring(0, 500));
+    return "";
+  }
+
+  // Debug: show raw Whisper response
+  Serial.printf("[AI] Whisper response: %s\n", response.substring(0, 300).c_str());
+
+  // Parse transcription text from response JSON: {"text":"..."}
   int textIdx = response.indexOf("\"text\":");
   if (textIdx < 0) {
     Serial.println("[AI] No text in transcription response");
@@ -1235,7 +1722,6 @@ String aiTranscribe(uint8_t *wavData, size_t wavLen) {
     return "";
   }
 
-  // Extract text value
   String result = "";
   int startQuote = response.indexOf('"', textIdx + 7);
   if (startQuote >= 0) {
@@ -1292,7 +1778,7 @@ char* aiCaptureBase64(size_t &outLen) {
 }
 
 // Send text (+ camera image) to GPT-4o-mini and get a response
-String aiChat(String userText) {
+String aiChat(WiFiClientSecure &client, String userText) {
   Serial.println("[AI] Sending to GPT-4o-mini (with vision)...");
 
   // Capture camera frame and base64-encode
@@ -1309,7 +1795,7 @@ String aiChat(String userText) {
     "CAMERA RULES: "
     "When the user says something generic or casual like a greeting (hi, hello, hey, "
     "how are you, what's up, how is it going, etc.), USE the camera image to say something "
-    "smart and observational. Compliment the person if you see them, comment on the room, "
+    "smart and observational. Compliment the person if you see them, comment on what you observe, "
     "notice something interesting, or react to what you see. Make it feel personal and "
     "delightful — like a friend who actually pays attention. "
     "When the user asks a specific question about a topic (tell me about space, what is "
@@ -1354,23 +1840,13 @@ String aiChat(String userText) {
 
   size_t contentLength = jsonPrefix.length() + (hasImage ? b64Len : 0) + jsonSuffix.length();
 
-  // Connect via WiFiClientSecure (chunked writes, same pattern as aiTranscribe)
-  WiFiClientSecure client;
-  client.setInsecure();
-
-  if (!client.connect("api.openai.com", 443)) {
-    Serial.println("[AI] Connection to OpenAI failed");
-    if (b64Img) free(b64Img);
-    return "";
-  }
-
-  // Send HTTP headers
+  // Send HTTP headers (reuse shared TLS connection)
   client.println("POST /v1/chat/completions HTTP/1.1");
   client.println("Host: api.openai.com");
   client.println("Authorization: Bearer " + openaiKey);
   client.println("Content-Type: application/json");
   client.println("Content-Length: " + String(contentLength));
-  client.println("Connection: close");
+  client.println("Connection: keep-alive");
   client.println();
 
   // Send JSON prefix
@@ -1393,21 +1869,12 @@ String aiChat(String userText) {
     client.print(jsonSuffix);
   }
 
-  // Read response
-  String response = "";
-  unsigned long timeout = millis();
-  while (client.connected() || client.available()) {
-    if (client.available()) {
-      response += client.readStringUntil('\n');
-      timeout = millis();
-    }
-    if (millis() - timeout > 30000) break;
-  }
-  client.stop();
+  // Read response using Content-Length based reader (keep-alive safe)
+  int httpStatus = 0;
+  String response = readHttpResponse(client, httpStatus);
 
-  // Check for HTTP errors
-  if (response.indexOf("200 OK") < 0) {
-    Serial.println("[AI] GPT HTTP error");
+  if (httpStatus != 200) {
+    Serial.printf("[AI] GPT HTTP error: %d\n", httpStatus);
     Serial.println(response.substring(0, 500));
     return "";
   }
@@ -1443,7 +1910,7 @@ String aiChat(String userText) {
 }
 
 // Download TTS audio from OpenAI into PSRAM, then play back smoothly
-bool aiSpeak(String text) {
+bool aiSpeak(WiFiClientSecure &client, String text) {
   Serial.println("[AI] Text-to-speech...");
 
   // Build TTS request JSON
@@ -1454,58 +1921,34 @@ bool aiSpeak(String text) {
 
   // NOTE: speaker was already end()'d in aiStartRecording() — don't double-end
 
-  HTTPClient http;
-  http.setTimeout(60000);
-  http.useHTTP10(true);
-  http.begin("https://api.openai.com/v1/audio/speech");
-  http.addHeader("Content-Type", "application/json");
-  http.addHeader("Authorization", "Bearer " + openaiKey);
-
-  int httpCode = http.POST(jsonBody);
-
-  if (httpCode != HTTP_CODE_OK) {
-    Serial.printf("[AI] TTS HTTP error: %d\n", httpCode);
-    http.end();
-    return false;
-  }
+  // Send HTTP request (last in pipeline → Connection: close)
+  client.println("POST /v1/audio/speech HTTP/1.1");
+  client.println("Host: api.openai.com");
+  client.println("Authorization: Bearer " + openaiKey);
+  client.println("Content-Type: application/json");
+  client.println("Content-Length: " + String(jsonBody.length()));
+  client.println("Connection: close");
+  client.println();
+  client.print(jsonBody);
 
   // --- Download ENTIRE WAV response into PSRAM first ---
   // This decouples network jitter from audio playback (no DMA underruns).
   // In AP+STA mode the WiFi radio time-shares, causing bursty data delivery.
-  // Streaming directly to I2S caused noise after the initial burst was consumed.
   const size_t maxAudioSize = 2 * 1024 * 1024;  // 2MB (~43s at 24kHz 16-bit mono)
   uint8_t *audioBuf = (uint8_t*)ps_malloc(maxAudioSize);
   if (!audioBuf) {
     Serial.println("[AI] Failed to allocate PSRAM audio buffer");
-    http.end();
     return false;
   }
 
-  WiFiClient *stream = http.getStreamPtr();
-  size_t audioLen = 0;
-  uint8_t tmpBuf[2048];
-  unsigned long lastData = millis();
+  int httpStatus = 0;
+  size_t audioLen = readHttpResponseBinary(client, httpStatus, audioBuf, maxAudioSize);
 
-  Serial.println("[AI] Downloading TTS audio to PSRAM...");
-  while (http.connected()) {
-    size_t avail = stream->available();
-    if (avail > 0) {
-      lastData = millis();
-      size_t toRead = min(avail, sizeof(tmpBuf));
-      size_t bytesRead = stream->read(tmpBuf, toRead);
-      if (audioLen + bytesRead <= maxAudioSize) {
-        memcpy(audioBuf + audioLen, tmpBuf, bytesRead);
-        audioLen += bytesRead;
-      } else {
-        Serial.println("[AI] Audio buffer full, truncating");
-        break;
-      }
-    } else {
-      if (millis() - lastData > 10000) break;  // timeout
-      delay(1);
-    }
+  if (httpStatus != 200) {
+    Serial.printf("[AI] TTS HTTP error: %d\n", httpStatus);
+    free(audioBuf);
+    return false;
   }
-  http.end();
 
   Serial.printf("[AI] Downloaded %u bytes\n", audioLen);
 
@@ -1573,6 +2016,16 @@ bool aiSpeak(String text) {
   return true;
 }
 
+// Helper: cleanup and exit conversation task on error
+static void aiConversationCleanup(const char* errorMsg) {
+  lastAIResponse = errorMsg;
+  speaker.setPins(I2S_BCLK, I2S_LRC, I2S_DOUT);
+  speaker.begin(I2S_MODE_STD, HORN_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
+  speakerOk = true;
+  aiState = AI_IDLE;
+  aiModeActive = false;
+}
+
 // Full AI conversation pipeline (runs as FreeRTOS task)
 void aiConversationTask(void* param) {
   Serial.println("[AI] Conversation task started");
@@ -1584,13 +2037,7 @@ void aiConversationTask(void* param) {
 
   if (!wavBuf || wavSize == 0) {
     Serial.println("[AI] No audio recorded");
-    lastAIResponse = "I didn't catch anything. Try again!";
-    // Reinit speaker before exiting
-    speaker.setPins(I2S_BCLK, I2S_LRC, I2S_DOUT);
-    speaker.begin(I2S_MODE_STD, HORN_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
-    speakerOk = true;
-    aiState = AI_IDLE;
-    aiModeActive = false;
+    aiConversationCleanup("I didn't catch anything. Try again!");
     vTaskDelete(NULL);
     return;
   }
@@ -1598,43 +2045,71 @@ void aiConversationTask(void* param) {
   // --- Phase 2: Process (STT → GPT → TTS) ---
   aiState = AI_PROCESSING;
 
+  // Create shared TLS connection (single handshake for all 3 API calls)
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(60000);  // 60 seconds — API calls can take a while
+
+  if (!client.connect("api.openai.com", 443)) {
+    Serial.println("[AI] Connection to OpenAI failed");
+    free(wavBuf);
+    aiConversationCleanup("Can't reach the internet. Check WiFi!");
+    vTaskDelete(NULL);
+    return;
+  }
+  Serial.println("[AI] TLS connection established (shared for pipeline)");
+
   // Transcribe
-  String userText = aiTranscribe(wavBuf, wavSize);
-  free(wavBuf);  // free WAV buffer
+  String userText = aiTranscribe(client, wavBuf, wavSize);
+  free(wavBuf);
 
   if (userText.length() == 0) {
     Serial.println("[AI] Transcription empty");
-    lastAIResponse = "Sorry, I couldn't hear you. Try again!";
-    // Reinit speaker
-    speaker.setPins(I2S_BCLK, I2S_LRC, I2S_DOUT);
-    speaker.begin(I2S_MODE_STD, HORN_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
-    speakerOk = true;
-    aiState = AI_IDLE;
-    aiModeActive = false;
+    client.stop();
+    aiConversationCleanup("Sorry, I couldn't hear you. Try again!");
     vTaskDelete(NULL);
     return;
   }
   lastUserText = userText;
 
+  // Reconnect if server closed after transcribe
+  if (!client.connected()) {
+    Serial.println("[AI] Reconnecting after transcribe...");
+    client.stop();
+    if (!client.connect("api.openai.com", 443)) {
+      aiConversationCleanup("Lost connection. Try again!");
+      vTaskDelete(NULL);
+      return;
+    }
+  }
+
   // Chat with GPT
-  String reply = aiChat(userText);
+  String reply = aiChat(client, userText);
   if (reply.length() == 0) {
-    lastAIResponse = "Hmm, I had trouble thinking. Let me try again!";
-    // Reinit speaker
-    speaker.setPins(I2S_BCLK, I2S_LRC, I2S_DOUT);
-    speaker.begin(I2S_MODE_STD, HORN_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
-    speakerOk = true;
-    aiState = AI_IDLE;
-    aiModeActive = false;
+    client.stop();
+    aiConversationCleanup("Hmm, I had trouble thinking. Let me try again!");
     vTaskDelete(NULL);
     return;
   }
   lastAIResponse = reply;
 
+  // Always reconnect before TTS — server may close keep-alive at any time,
+  // and client.connected() isn't always reliable for detecting it.
+  // This costs one extra handshake (~1.5s) but guarantees TTS works.
+  client.stop();
+  if (!client.connect("api.openai.com", 443)) {
+    Serial.println("[AI] Reconnect for TTS failed");
+    aiConversationCleanup("Lost connection before speaking!");
+    vTaskDelete(NULL);
+    return;
+  }
+  Serial.println("[AI] Reconnected for TTS");
+
   // --- Phase 3: Speak ---
   aiState = AI_SPEAKING;
-  aiSpeak(reply);
+  aiSpeak(client, reply);
 
+  client.stop();  // defensive cleanup
   Serial.println("[AI] Conversation complete");
   aiState = AI_IDLE;
   aiModeActive = false;
@@ -1991,22 +2466,36 @@ cursor:pointer;-webkit-tap-highlight-color:transparent;transition:all 0.2s}
 background:rgba(200,56,88,0.06);box-shadow:0 2px 10px rgba(200,56,88,0.08)}
 .set-panel{display:none;width:100%;max-width:360px;padding:0 24px}
 .set-panel.active{display:block}
-.voice-grid{display:grid;grid-template-columns:repeat(3,1fr);
-gap:10px;width:100%}
-.voice-card{padding:12px 8px;border-radius:14px;
+.set-section{margin-bottom:22px}
+.set-label{font-size:11px;font-weight:700;letter-spacing:1px;
+color:rgba(0,0,0,0.3);text-transform:uppercase;margin-bottom:8px}
+.set-hint{font-size:9px;color:rgba(0,0,0,0.18);margin-bottom:10px;
+letter-spacing:0.3px}
+.set-select{width:100%;padding:11px 14px;border-radius:12px;
 background:rgba(255,255,255,0.55);backdrop-filter:blur(20px) saturate(1.2);
 -webkit-backdrop-filter:blur(20px) saturate(1.2);
-border:1.5px solid rgba(0,0,0,0.05);box-shadow:0 2px 8px rgba(0,0,0,0.03);
-text-align:center;cursor:pointer;-webkit-tap-highlight-color:transparent;
-transition:all 0.2s}
-.voice-card:active{transform:scale(0.93)}
-.voice-card .vname{font-size:11px;font-weight:700;letter-spacing:0.5px;
-color:rgba(0,0,0,0.45);text-transform:capitalize}
-.voice-card .vdesc{font-size:8px;color:rgba(0,0,0,0.2);
-letter-spacing:0.3px;margin-top:3px}
-.voice-card.selected{border-color:rgba(200,56,88,0.3);
-background:rgba(200,56,88,0.06);box-shadow:0 2px 14px rgba(200,56,88,0.08)}
-.voice-card.selected .vname{color:rgba(180,40,60,0.65)}
+border:1.5px solid rgba(0,0,0,0.06);box-shadow:0 2px 8px rgba(0,0,0,0.03);
+font-size:12px;font-weight:600;color:rgba(0,0,0,0.4);
+appearance:none;-webkit-appearance:none;
+background-image:url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='10' height='6'%3E%3Cpath d='M0 0l5 6 5-6z' fill='rgba(0,0,0,0.2)'/%3E%3C/svg%3E");
+background-repeat:no-repeat;background-position:right 14px center;
+cursor:pointer;outline:none;transition:all 0.15s}
+.set-select:focus{border-color:rgba(200,56,88,0.3);
+box-shadow:0 2px 14px rgba(200,56,88,0.08)}
+.set-slider{width:100%;height:6px;border-radius:3px;
+background:rgba(0,0,0,0.06);outline:none;
+-webkit-appearance:none;appearance:none;cursor:pointer}
+.set-slider::-webkit-slider-thumb{-webkit-appearance:none;
+width:22px;height:22px;border-radius:50%;
+background:rgba(255,255,255,0.9);border:2px solid rgba(200,56,88,0.35);
+box-shadow:0 2px 8px rgba(0,0,0,0.1);cursor:pointer;transition:all 0.15s}
+.set-slider::-webkit-slider-thumb:active{transform:scale(1.15);
+border-color:rgba(200,56,88,0.5)}
+.set-slider-labels{display:flex;justify-content:space-between;
+align-items:center;margin-top:6px;font-size:8px;font-weight:600;
+letter-spacing:0.3px;color:rgba(0,0,0,0.18)}
+.set-slider-labels span:nth-child(2){font-size:10px;font-weight:700;
+color:rgba(200,56,88,0.5);min-width:40px;text-align:center}
 
 /* === WiFi Config === */
 .wifi-conn-status{padding:12px 14px;border-radius:12px;margin-bottom:16px;
@@ -2184,39 +2673,32 @@ border-color:rgba(40,130,220,0.15)}
   <div class="set-back" onclick="exitSettings()"><div class="ic">&#x2190;</div></div>
   <div class="set-title">Settings</div>
   <div class="set-tabs">
-    <div class="set-tab active" id="tabVoice" onclick="switchTab('voice')">&#x1F399; Voice</div>
+    <div class="set-tab active" id="tabVoice" onclick="switchTab('voice')">&#x1F916; AI Chat</div>
     <div class="set-tab" id="tabWifi" onclick="switchTab('wifi')">&#x1F4F6; Wi-Fi</div>
   </div>
 
-  <!-- Voice Panel -->
+  <!-- AI Chat Panel -->
   <div class="set-panel active" id="panelVoice">
-    <div class="voice-grid" id="voiceGrid">
-      <div class="voice-card" data-voice="alloy" onclick="pickVoice(this)">
-        <div class="vc-name">Alloy</div><div class="vc-desc">Neutral, balanced</div>
-      </div>
-      <div class="voice-card" data-voice="ash" onclick="pickVoice(this)">
-        <div class="vc-name">Ash</div><div class="vc-desc">Warm, conversational</div>
-      </div>
-      <div class="voice-card" data-voice="coral" onclick="pickVoice(this)">
-        <div class="vc-name">Coral</div><div class="vc-desc">Friendly, upbeat</div>
-      </div>
-      <div class="voice-card" data-voice="echo" onclick="pickVoice(this)">
-        <div class="vc-name">Echo</div><div class="vc-desc">Smooth, deep</div>
-      </div>
-      <div class="voice-card" data-voice="fable" onclick="pickVoice(this)">
-        <div class="vc-name">Fable</div><div class="vc-desc">British, storytelling</div>
-      </div>
-      <div class="voice-card" data-voice="onyx" onclick="pickVoice(this)">
-        <div class="vc-name">Onyx</div><div class="vc-desc">Deep, authoritative</div>
-      </div>
-      <div class="voice-card" data-voice="nova" onclick="pickVoice(this)">
-        <div class="vc-name">Nova</div><div class="vc-desc">Warm, female</div>
-      </div>
-      <div class="voice-card" data-voice="sage" onclick="pickVoice(this)">
-        <div class="vc-name">Sage</div><div class="vc-desc">Calm, thoughtful</div>
-      </div>
-      <div class="voice-card" data-voice="shimmer" onclick="pickVoice(this)">
-        <div class="vc-name">Shimmer</div><div class="vc-desc">Soft, gentle</div>
+    <div class="set-section">
+      <div class="set-label">Voice</div>
+      <select class="set-select" id="voiceSelect" onchange="pickVoice(this.value)">
+        <option value="alloy">Alloy &mdash; Neutral, balanced</option>
+        <option value="ash">Ash &mdash; Warm, conversational</option>
+        <option value="coral">Coral &mdash; Friendly, upbeat</option>
+        <option value="echo">Echo &mdash; Smooth, deep</option>
+        <option value="fable">Fable &mdash; British, storytelling</option>
+        <option value="onyx">Onyx &mdash; Deep, authoritative</option>
+        <option value="nova">Nova &mdash; Warm, female</option>
+        <option value="sage">Sage &mdash; Calm, thoughtful</option>
+        <option value="shimmer">Shimmer &mdash; Soft, gentle</option>
+      </select>
+    </div>
+    <div class="set-section">
+      <div class="set-label">Snap Sensitivity</div>
+      <div class="set-hint">How loud a snap must be to trigger AI chat</div>
+      <input type="range" class="set-slider" id="snapSlider" min="5000" max="30000" step="1000" value="15000" oninput="updateSnapVal(this.value)" onchange="saveSnapThreshold(this.value)">
+      <div class="set-slider-labels">
+        <span>Sensitive</span><span id="snapVal">15000</span><span>Less sensitive</span>
       </div>
     </div>
   </div>
@@ -2285,14 +2767,23 @@ border-color:rgba(40,130,220,0.15)}
   }
   updateMenuWifi();
 
+  var rcPingInterval=null;
   window.enterRC=function(){
     vib(25,document.getElementById('mm-rc'));
+    var xm=new XMLHttpRequest();xm.open('GET','/mode?m=rc',true);xm.send();
     menuEl.classList.add('hidden');
     document.body.classList.add('rc-mode');
     connectStream();
+    // Start heartbeat ping every 3 seconds
+    if(rcPingInterval) clearInterval(rcPingInterval);
+    rcPingInterval=setInterval(function(){
+      var xp=new XMLHttpRequest();xp.open('GET','/rc_ping',true);xp.send();
+    },3000);
   };
   window.exitRC=function(){
     vib(25,document.getElementById('backBtn'));
+    // Stop heartbeat
+    if(rcPingInterval){clearInterval(rcPingInterval);rcPingInterval=null;}
     document.body.classList.remove('rc-mode');
     menuEl.classList.remove('hidden');
     updateMenuWifi();
@@ -2306,6 +2797,7 @@ border-color:rgba(40,130,220,0.15)}
       laserBtn.classList.remove('on');
       var xl=new XMLHttpRequest();xl.open('GET','/laser?s=0',true);xl.send();
     }
+    var xm=new XMLHttpRequest();xm.open('GET','/mode?m=ai',true);xm.send();
   };
 
   // ---- AI Mode ----
@@ -2760,7 +3252,9 @@ border-color:rgba(40,130,220,0.15)}
 
   // ========== Settings ==========
   var settingsEl=document.getElementById('settings');
-  var voiceGrid=document.getElementById('voiceGrid');
+  var voiceSelect=document.getElementById('voiceSelect');
+  var snapSlider=document.getElementById('snapSlider');
+  var snapValEl=document.getElementById('snapVal');
   var tabVoice=document.getElementById('tabVoice');
   var tabWifi=document.getElementById('tabWifi');
   var panelVoice=document.getElementById('panelVoice');
@@ -2783,15 +3277,16 @@ border-color:rgba(40,130,220,0.15)}
     vib(25,document.getElementById('mm-set'));
     menuEl.classList.add('hidden');
     settingsEl.classList.add('active');
-    // Reset to Voice tab
     switchTab('voice');
-    // Fetch current voice and highlight it
+    // Fetch current settings and populate controls
     var x=new XMLHttpRequest();
     x.onreadystatechange=function(){
       if(x.readyState===4&&x.status===200){
         try{
           var j=JSON.parse(x.responseText);
-          highlightVoice(j.voice);
+          voiceSelect.value=j.voice;
+          snapSlider.value=j.threshold;
+          snapValEl.textContent=j.threshold;
         }catch(e){}
       }
     };
@@ -2805,23 +3300,20 @@ border-color:rgba(40,130,220,0.15)}
     updateMenuWifi();
   };
 
-  function highlightVoice(v){
-    var cards=voiceGrid.querySelectorAll('.voice-card');
-    for(var i=0;i<cards.length;i++){
-      if(cards[i].getAttribute('data-voice')===v){
-        cards[i].classList.add('selected');
-      }else{
-        cards[i].classList.remove('selected');
-      }
-    }
-  }
-
-  window.pickVoice=function(el){
-    vib(15,el);
-    var v=el.getAttribute('data-voice');
-    highlightVoice(v);
+  window.pickVoice=function(v){
+    vib(15);
     var x=new XMLHttpRequest();
     x.open('GET','/settings_set?voice='+v,true);x.send();
+  };
+
+  window.updateSnapVal=function(val){
+    snapValEl.textContent=val;
+  };
+
+  window.saveSnapThreshold=function(val){
+    vib(15);
+    var x=new XMLHttpRequest();
+    x.open('GET','/settings_set?threshold='+val,true);x.send();
   };
 
   // ========== WiFi Configuration ==========
@@ -3180,7 +3672,7 @@ static esp_err_t temp_handler(httpd_req_t *req) {
 // ==================== Settings HTTP Handlers ====================
 
 static esp_err_t settings_get_handler(httpd_req_t *req) {
-  String json = "{\"voice\":\"" + ttsVoice + "\"}";
+  String json = "{\"voice\":\"" + ttsVoice + "\",\"threshold\":" + String(snapThreshold) + "}";
   httpd_resp_set_type(req, "application/json");
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
   return httpd_resp_sendstr(req, json.c_str());
@@ -3195,11 +3687,22 @@ static esp_err_t settings_set_handler(httpd_req_t *req) {
     if (httpd_query_key_value(buf, "voice", param, sizeof(param)) == ESP_OK) {
       ttsVoice = String(param);
       Serial.printf("[Settings] Voice changed to: %s\n", ttsVoice.c_str());
-      // Persist to NVS
       Preferences p;
       p.begin("settings", false);
       p.putString("voice", ttsVoice);
       p.end();
+    }
+    char thrParam[8];
+    if (httpd_query_key_value(buf, "threshold", thrParam, sizeof(thrParam)) == ESP_OK) {
+      int val = atoi(thrParam);
+      if (val >= 5000 && val <= 30000) {
+        snapThreshold = val;
+        Serial.printf("[Settings] Snap threshold changed to: %d\n", snapThreshold);
+        Preferences p;
+        p.begin("settings", false);
+        p.putInt("snap_thr", snapThreshold);
+        p.end();
+      }
     }
   }
   httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
@@ -3374,13 +3877,78 @@ static esp_err_t ai_status_handler(httpd_req_t *req) {
   return httpd_resp_sendstr(req, json.c_str());
 }
 
+// ==================== Mode Switch Handler ====================
+
+static esp_err_t mode_handler(httpd_req_t *req) {
+  char buf[32];
+  int buf_len = httpd_req_get_url_query_len(req) + 1;
+  if (buf_len > 1 && buf_len <= (int)sizeof(buf)) {
+    httpd_req_get_url_query_str(req, buf, buf_len);
+    char param[8];
+    if (httpd_query_key_value(buf, "m", param, sizeof(param)) == ESP_OK) {
+      if (strcmp(param, "rc") == 0) {
+        // Enter RC mode
+        Serial.println("[Mode] -> RC");
+        rcModeActive = true;
+        lastRCHeartbeat = millis();  // start heartbeat watchdog
+
+        // Give snap task time to release mic
+        vTaskDelay(pdMS_TO_TICKS(300));
+
+        // Re-init speaker for FM synth motor sounds
+        speaker.setPins(I2S_BCLK, I2S_LRC, I2S_DOUT);
+        if (speaker.begin(I2S_MODE_STD, HORN_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) {
+          speakerOk = true;
+        }
+        aiModeActive = false;  // allow FM synth
+
+        // Switch to joystick expression tracking
+        exprMode = EXPR_JOYSTICK;
+        lastJoystickActivity = millis();
+        currentEyeDir = (EyeDirection)255;
+
+      } else if (strcmp(param, "ai") == 0) {
+        // Enter AI mode
+        Serial.println("[Mode] -> AI");
+        rcModeActive = false;
+
+        // Suppress FM synth, release speaker for mic
+        aiModeActive = true;
+        speaker.end();
+        delay(50);
+        speakerOk = false;
+
+        // Stop motors (safety)
+        motorsStop();
+
+        // Switch to AI expression mode
+        exprMode = EXPR_AI;
+        lastDrawnAIState = (AIState)255;
+        drawRGBFrame(expr_joy_bliss);
+      }
+    }
+  }
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_sendstr(req, "OK");
+  return ESP_OK;
+}
+
+// ==================== RC Heartbeat Ping ====================
+
+static esp_err_t rc_ping_handler(httpd_req_t *req) {
+  lastRCHeartbeat = millis();
+  httpd_resp_set_hdr(req, "Access-Control-Allow-Origin", "*");
+  httpd_resp_sendstr(req, "OK");
+  return ESP_OK;
+}
+
 // ==================== Start Servers ====================
 
 void startServers() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = 80;
   config.ctrl_port = 32768;
-  config.max_uri_handlers = 22;  // AI + settings + WiFi endpoints
+  config.max_uri_handlers = 24;  // AI + settings + WiFi + mode + ping endpoints
   config.stack_size = 8192;      // larger stack for WiFi scan handler
 
   httpd_uri_t index_uri = { .uri = "/",            .method = HTTP_GET, .handler = index_handler,   .user_ctx = NULL };
@@ -3401,6 +3969,8 @@ void startServers() {
   httpd_uri_t wf_save_uri  = { .uri = "/wifi_save",    .method = HTTP_GET, .handler = wifi_save_handler,    .user_ctx = NULL };
   httpd_uri_t wf_del_uri   = { .uri = "/wifi_delete",  .method = HTTP_GET, .handler = wifi_delete_handler,  .user_ctx = NULL };
   httpd_uri_t wf_conn_uri  = { .uri = "/wifi_connect", .method = HTTP_GET, .handler = wifi_connect_handler, .user_ctx = NULL };
+  httpd_uri_t mode_uri     = { .uri = "/mode",         .method = HTTP_GET, .handler = mode_handler,         .user_ctx = NULL };
+  httpd_uri_t ping_uri     = { .uri = "/rc_ping",     .method = HTTP_GET, .handler = rc_ping_handler,      .user_ctx = NULL };
 
   if (httpd_start(&control_httpd, &config) == ESP_OK) {
     httpd_register_uri_handler(control_httpd, &index_uri);
@@ -3421,6 +3991,8 @@ void startServers() {
     httpd_register_uri_handler(control_httpd, &wf_save_uri);
     httpd_register_uri_handler(control_httpd, &wf_del_uri);
     httpd_register_uri_handler(control_httpd, &wf_conn_uri);
+    httpd_register_uri_handler(control_httpd, &mode_uri);
+    httpd_register_uri_handler(control_httpd, &ping_uri);
     Serial.println("[OK] Control server on port 80");
   }
 
@@ -3481,26 +4053,39 @@ void setup() {
     Serial.println("[WiFi] No saved networks — use Settings to add one");
   }
 
-  // Load saved TTS voice from NVS
+  // Load saved settings from NVS
   {
     Preferences p;
     p.begin("settings", true);
     ttsVoice = p.getString("voice", "alloy");
+    snapThreshold = p.getInt("snap_thr", 15000);
     p.end();
-    Serial.printf("[Settings] Voice: %s\n", ttsVoice.c_str());
+    Serial.printf("[Settings] Voice: %s, Snap threshold: %d\n", ttsVoice.c_str(), snapThreshold);
   }
 
   startServers();
 
   // Play boot animation on LED face after everything is initialized
   playBootAnimation();
-  lastJoystickActivity = millis();  // start idle timer from now
+  lastJoystickActivity = millis();
+
+  // --- AI-Default Mode: start in AI mode with snap detection ---
+  exprMode = EXPR_AI;
+  lastDrawnAIState = (AIState)255;  // force first draw
+  aiModeActive = true;              // suppress FM synth (snap mic needs I2S)
+  drawRGBFrame(expr_joy_bliss);     // default idle face
+
+  // Release speaker so snap detection mic can use I2S
+  speaker.end();
+  delay(50);
+  speakerOk = false;
+
+  // Start snap detection background task on core 0
+  xTaskCreatePinnedToCore(snapDetectionTask, "snap_det", 4096, NULL, 3, &snapTaskHandle, 0);
 
   Serial.println("\n--- Ready! ---");
-  Serial.println("1. Connect phone to 'PAWME-Robot' WiFi");
-  Serial.println("2. Open http://192.168.4.1 in browser");
-  Serial.println("3. Hold phone LANDSCAPE");
-  Serial.println("4. Left thumb = drive, Right thumb = turn + tilt\n");
+  Serial.println("AI mode active -- double-snap to talk");
+  Serial.println("Open http://192.168.4.1 for remote control");
 }
 
 // ==================== Loop ====================
@@ -3509,6 +4094,21 @@ void loop() {
   if (motorsRunning && (millis() - lastCmdTime > MOTOR_TIMEOUT_MS)) {
     motorsStop();
     Serial.println("[Safety] Motors stopped - timeout");
+  }
+
+  // RC heartbeat watchdog: auto-switch to AI mode if RC page stops pinging
+  if (rcModeActive && lastRCHeartbeat > 0 && (millis() - lastRCHeartbeat > RC_HEARTBEAT_TIMEOUT)) {
+    Serial.println("[Watchdog] RC heartbeat timeout — switching to AI mode");
+    lastRCHeartbeat = 0;  // prevent re-triggering
+    rcModeActive = false;
+    aiModeActive = true;
+    speaker.end();
+    delay(50);
+    speakerOk = false;
+    motorsStop();
+    exprMode = EXPR_AI;
+    lastDrawnAIState = (AIState)255;
+    drawRGBFrame(expr_joy_bliss);
   }
 
   // Update expression state machine (joystick tracking, idle, heart)
